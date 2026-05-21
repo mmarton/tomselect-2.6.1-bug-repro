@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Tom Select 2.6.0 vs 2.6.1 — virtual_scroll + preload + server-side filter regression</title>
+<style>
+    body { font: 14px/1.4 system-ui, sans-serif; margin: 0; padding: 16px; color: #222; }
+    h1 { font-size: 18px; margin: 0 0 8px; }
+    p  { margin: 4px 0; }
+    code { background: #f3f3f3; padding: 1px 4px; border-radius: 3px; }
+    .frames { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 12px; }
+    .frames > div { border: 1px solid #ccc; border-radius: 6px; overflow: hidden; }
+    .frames h2 { font-size: 14px; margin: 0; padding: 8px 10px; background: #f7f7f7; border-bottom: 1px solid #ddd; }
+    .frames .bad  h2 { background: #fde8e8; color: #8a1f1f; }
+    .frames .good h2 { background: #e7f6ec; color: #1e6b34; }
+    iframe { width: 100%; height: 520px; border: 0; display: block; }
+    /* --- reproducer (inner) --- */
+    .inner { padding: 12px; font: 14px/1.4 system-ui, sans-serif; }
+    .inner ol { padding-left: 18px; margin: 6px 0 12px; }
+    .inner .count { margin-top: 10px; font-weight: 600; }
+    .inner select { width: 100%; }
+</style>
+</head>
+<body>
+
+<script>
+    // If this page is rendered inside an iframe (?inner=1&v=...), render only the reproducer.
+    var params = new URLSearchParams(location.search);
+    var inner  = params.get('inner') === '1';
+    var version = params.get('v') || '2.6.1';
+</script>
+
+<!-- ============================================================ -->
+<!-- Outer shell: shown only when NOT inside the iframe            -->
+<!-- ============================================================ -->
+<div id="shell">
+    <h1>Tom Select 2.6.0 → 2.6.1 regression with <code>virtual_scroll</code> + <code>preload</code> + server-side filter</h1>
+    <p>
+        Symfony UX Autocomplete configures Tom Select with
+        <code>plugins: { virtual_scroll: {} }</code>,
+        <code>preload: 'focus'</code>, and
+        <code>score: () =&gt; () =&gt; 1</code> (server filters, no client-side score).
+        Tom Select <a href="https://github.com/orchidjs/tom-select/pull/998">PR #998</a> (shipped in 2.6.1) updates
+        <code>default_values</code> after the initial preload to include every preloaded option key.
+        The plugin's <code>clearFilter</code> then refuses to clear those keys between loads, so
+        previously preloaded items remain visible during search — and with a no-op client score they all stay in the dropdown.
+    </p>
+    <p><b>Repro steps</b> (do this in <i>both</i> panels):</p>
+    <ol>
+        <li>Click the select — preload fires; the server returns 20 fruits.</li>
+        <li>Type <code>ap</code> — the fake server returns only <code>apple</code> and <code>apricot</code>.</li>
+        <li>Look at the dropdown and the option count under it.</li>
+    </ol>
+    <p>
+        <b>Expected (2.6.0):</b> 2 visible options.
+        <b>Actual (2.6.1):</b> ~22 visible options (preloaded items leak through).
+    </p>
+
+    <div class="frames">
+        <div class="good">
+            <h2>tom-select@2.6.0 — works</h2>
+            <iframe src="?inner=1&v=2.6.0"></iframe>
+        </div>
+        <div class="bad">
+            <h2>tom-select@2.6.1 — broken</h2>
+            <iframe src="?inner=1&v=2.6.1"></iframe>
+        </div>
+    </div>
+</div>
+
+<!-- ============================================================ -->
+<!-- Inner reproducer: shown only when inside the iframe           -->
+<!-- ============================================================ -->
+<div id="repro" class="inner" style="display:none">
+    <p>tom-select <b><span id="ver"></span></b></p>
+    <select id="sel" placeholder="Type 'ap' after preload…"></select>
+    <p class="count">Options in dropdown after filtering: <span id="count">—</span></p>
+    <p style="color:#666">Server returns only fruits whose name contains the query. The first load (empty query) returns all 20.</p>
+</div>
+
+<script>
+(function () {
+    if (!inner) {
+        // outer shell — hide the inner placeholder and stop here.
+        document.getElementById('repro').remove();
+        return;
+    }
+    // inner mode: hide the shell, show only the reproducer
+    document.getElementById('shell').remove();
+    var reproEl = document.getElementById('repro');
+    reproEl.style.display = '';
+    document.getElementById('ver').textContent = version;
+
+    // Inject Tom Select CSS + JS for the requested version
+    var css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = 'https://cdn.jsdelivr.net/npm/tom-select@' + version + '/dist/css/tom-select.default.min.css';
+    document.head.appendChild(css);
+
+    var js = document.createElement('script');
+    js.src = 'https://cdn.jsdelivr.net/npm/tom-select@' + version + '/dist/js/tom-select.complete.min.js';
+    js.onload = init;
+    document.head.appendChild(js);
+
+    function init() {
+        var FRUITS = [
+            'apple','apricot','banana','blueberry','cherry',
+            'date','elderberry','fig','grape','kiwi',
+            'lemon','lime','mango','melon','orange',
+            'papaya','peach','pear','plum','raspberry'
+        ];
+
+        var ts = new TomSelect('#sel', {
+            valueField: 'id',
+            labelField: 'text',
+            searchField: 'text',
+            plugins: { virtual_scroll: {} },
+            preload: 'focus',
+            // mimic Symfony UX Autocomplete: server filters, no client-side scoring
+            score: function () { return function () { return 1; }; },
+            shouldLoad: function () { return true; },
+            firstUrl: function (query) { return 'fake://?q=' + encodeURIComponent(query); },
+            load: function (query, callback) {
+                var q = (query || '').toLowerCase();
+                var data = FRUITS
+                    .filter(function (w) { return w.indexOf(q) !== -1; })
+                    .map(function (w, i) { return { id: query + '|' + i + '|' + w, text: w }; });
+                this.setNextUrl(query, null);
+                setTimeout(function () { callback(data, []); }, 30);
+            },
+            onDropdownOpen: updateCount,
+            onType: function () { setTimeout(updateCount, 80); },
+            onLoad: function () { setTimeout(updateCount, 20); }
+        });
+
+        function updateCount() {
+            // count the visible <div data-selectable> entries in the dropdown
+            var visible = ts.dropdown_content.querySelectorAll('[data-selectable]').length;
+            document.getElementById('count').textContent = visible;
+        }
+    }
+})();
+</script>
+
+</body>
+</html>
